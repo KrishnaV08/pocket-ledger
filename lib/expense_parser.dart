@@ -40,7 +40,9 @@ List<Expense> parseExpenses(
       throw FormatException('unknown category: $modelCategory');
     }
     final category = useRules
-        ? (keywordCategory(description) ?? modelCategory)
+        ? (keywordCategory(description) ??
+              keywordCategory(source) ??
+              modelCategory)
         : modelCategory;
 
     final daysAgo = forcedDaysAgo ?? (e['days_ago'] as num).toInt();

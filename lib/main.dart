@@ -4,6 +4,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_edge_ai/flutter_edge_ai.dart';
 import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
 import 'package:liquid_glass_renderer/liquid_glass_renderer.dart';
+import 'package:pocket_ledger/llm/llm_settings.dart';
 
 import 'app/theme.dart';
 import 'config.dart';
@@ -21,15 +22,16 @@ Future<void> main() async {
     huggingFaceToken: hfToken.isEmpty ? null : hfToken,
   );
   final store = await ExpenseStore.open();
+  final settingsStore = LlmSettingsStore(FlutterSecretStore());
 
   runApp(MultiBlocProvider(
     providers: [
-      BlocProvider(create: (_) => ModelCubit()..init()),
+      RepositoryProvider<LlmSettingsStore>.value(value: settingsStore),
+      BlocProvider(create: (_) => ModelCubit(settingsStore)..init()),
       BlocProvider(create: (_) => ExpensesCubit(store)),
     ],
     child: const PocketLedgerApp(),
-  ));
-}
+  ));}
 
 class PocketLedgerApp extends StatelessWidget {
   const PocketLedgerApp({super.key});
@@ -53,9 +55,12 @@ class _Root extends StatelessWidget {
   Widget build(BuildContext context) {
     return BlocBuilder<ModelCubit, ModelState>(
       builder: (context, state) {
-        final Widget child = switch (state) {
+                final Widget child = switch (state) {
           ModelChecking() => const _Splash(key: ValueKey('splash')),
-          ModelReady() => const AppShell(key: ValueKey('shell')),
+          // Same key for both: switching engines in Settings keeps the shell
+          // (and the current tab) alive.
+          ModelReady() || ModelCloudReady() =>
+            const AppShell(key: ValueKey('shell')),
           _ => SetupScreen(key: const ValueKey('setup'), state: state),
         };
         return AnimatedSwitcher(duration: 500.ms, child: child);

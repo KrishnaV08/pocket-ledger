@@ -6,7 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart';
 import 'package:pocket_ledger/draft.dart';
+import 'package:pocket_ledger/llm/engine_wiring.dart';
+import 'package:pocket_ledger/llm/local_llm_backend.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../app/category_meta.dart';
@@ -23,9 +26,14 @@ import '../widgets/animated_amount.dart';
 import '../widgets/glass_card.dart';
 import '../widgets/gradient_button.dart';
 
-Future<void> showAddSheet(BuildContext context) async {
-  final model = context.read<ModelCubit>().state;
-  if (model is! ModelReady) return;
+Future<void> showAddSheet(
+  BuildContext context, {
+  String? initialReceiptText,
+  String? initialError,
+}) async {
+  final models = context.read<ModelCubit>();
+  // Works with either engine: on-device or your own API key.
+  if (models.state is! ModelReady && models.state is! ModelCloudReady) return;
   final expenses = context.read<ExpensesCubit>();
 
   await showModalBottomSheet<void>(
@@ -37,14 +45,21 @@ Future<void> showAddSheet(BuildContext context) async {
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black54,
     builder: (_) => BlocProvider(
-      create: (_) => AddCubit(ExpenseExtractor(model.model), expenses),
-      child: const AddSheet(),
+      create: (_) {
+        final cubit = createAddCubit(models, expenses);
+        if (initialReceiptText != null) {
+          cubit.submitReceipt(initialReceiptText);
+        }
+        return cubit;
+      },
+      child: AddSheet(initialError: initialError),
     ),
   );
 }
 
 class AddSheet extends StatefulWidget {
-  const AddSheet({super.key});
+  const AddSheet({super.key, this.initialError});
+  final String? initialError;
   @override
   State<AddSheet> createState() => _AddSheetState();
 }
@@ -58,6 +73,12 @@ class _AddSheetState extends State<AddSheet> {
   bool _isListening = false;
   bool _isScanning = false;
   String? _inputError;
+
+  @override
+  void initState() {
+    super.initState();
+    _inputError = widget.initialError;
+  }
 
   @override
   void dispose() {
@@ -129,61 +150,54 @@ class _AddSheetState extends State<AddSheet> {
 
   Future<void> _scanReceipt() async {
     HapticFeedback.mediumImpact();
+
     if (_isListening) {
       await _speech.stop();
-      if (mounted) setState(() => _isListening = false);
+      if (mounted) {
+        setState(() => _isListening = false);
+      }
     }
+
     if (!mounted) return;
     FocusScope.of(context).unfocus();
 
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
-      backgroundColor: const Color(0xFF121624),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 8),
-            ListTile(
-              leading: const Icon(
-                Icons.camera_alt_rounded,
-                color: Palette.teal,
-              ),
-              title: const Text('Take photo'),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
-            ListTile(
-              leading: const Icon(
-                Icons.photo_library_rounded,
-                color: Palette.violet,
-              ),
-              title: const Text('Choose from gallery'),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.65),
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => _ReceiptSourceSheet(
+        onSelected: (source) {
+          HapticFeedback.selectionClick();
+          Navigator.pop(ctx, source);
+        },
       ),
     );
 
     if (source == null || !mounted) return;
+
+    final modelCubit = context.read<ModelCubit>();
     setState(() {
       _isScanning = true;
       _inputError = null;
     });
 
     try {
+      if (source == ImageSource.camera) {
+        // Free GPU/native LLM memory before Android opens the heavy camera app.
+        await modelCubit.releaseForCamera();
+      }
       final text = await _scanner.scan(source);
+
       if (!mounted) return;
 
       if (text == null) {
         setState(() => _isScanning = false);
-        return; // User cancelled picker
+        return;
       }
-      if (text.isEmpty) {
+
+      if (text.trim().isEmpty) {
         setState(() {
           _isScanning = false;
           _inputError = 'Could not read any text from that receipt.';
@@ -192,13 +206,19 @@ class _AddSheetState extends State<AddSheet> {
       }
 
       setState(() => _isScanning = false);
-      context.read<AddCubit>().submit('Receipt:\n$text');
+
+      debugPrint('OCR:\n$text'); // real receipts become test cases
+      context.read<AddCubit>().submitReceipt(text);
     } catch (_) {
       if (mounted) {
         setState(() {
           _isScanning = false;
           _inputError = 'Failed to scan receipt. Try a clearer photo.';
         });
+      }
+    } finally {
+      if (source == ImageSource.camera) {
+        modelCubit.warmUp();
       }
     }
   }
@@ -247,9 +267,10 @@ class _AddSheetState extends State<AddSheet> {
             onScanReceipt: _scanReceipt,
             onSubmit: _submit,
           ),
-          AddThinking(:final text) => _ThinkingView(
+          AddThinking(:final text, :final providerLabel) => _ThinkingView(
             key: const ValueKey('thinking'),
             text: text,
+            providerLabel: providerLabel,
           ),
           AddReview r => _ReviewView(key: const ValueKey('review'), state: r),
           AddSaved(:final count) => _SavedView(
@@ -257,10 +278,10 @@ class _AddSheetState extends State<AddSheet> {
             count: count,
           ),
         };
-        final canClose = s is! AddThinking && s is! AddSaved;
+        final canClose = !_isScanning && s is! AddThinking && s is! AddSaved;
 
         return PopScope(
-          canPop: s is! AddThinking,
+          canPop: !_isScanning && s is! AddThinking,
           child: Padding(
             padding: EdgeInsets.only(bottom: inset),
             child: ClipRRect(
@@ -421,7 +442,7 @@ class _IdleView extends StatelessWidget {
                   Expanded(
                     child: TextField(
                       controller: controller,
-                      autofocus: true,
+                      autofocus: false,
                       minLines: 2,
                       maxLines: 4,
                       keyboardType: TextInputType.text,
@@ -610,8 +631,12 @@ class _MicButton extends StatelessWidget {
 // ------------------------------------------------------------ thinking
 
 class _ThinkingView extends StatefulWidget {
-  const _ThinkingView({super.key, required this.text});
+  const _ThinkingView({super.key, required this.text, this.providerLabel});
   final String text;
+
+  /// Null means the on-device model is running.
+  final String? providerLabel;
+
   @override
   State<_ThinkingView> createState() => _ThinkingViewState();
 }
@@ -642,6 +667,7 @@ class _ThinkingViewState extends State<_ThinkingView> {
 
   @override
   Widget build(BuildContext context) {
+    final cloud = widget.providerLabel != null;
     return SizedBox(
       width: double.infinity,
       child: Padding(
@@ -663,14 +689,25 @@ class _ThinkingViewState extends State<_ThinkingView> {
               ),
             ),
             const SizedBox(height: 6),
-            const Row(
+            Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.lock_rounded, size: 13, color: Palette.teal),
-                SizedBox(width: 6),
-                Text(
-                  'Running on this phone. Nothing is sent anywhere.',
-                  style: TextStyle(fontSize: 12, color: Palette.textDim),
+                Icon(
+                  cloud ? Icons.cloud_upload_outlined : Icons.lock_rounded,
+                  size: 13,
+                  color: cloud ? Palette.violet : Palette.teal,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    cloud
+                        ? 'Sent to ${widget.providerLabel} with your own API key.'
+                        : 'Running on this phone. Nothing is sent anywhere.',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Palette.textDim,
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -783,6 +820,13 @@ class _ReviewView extends StatelessWidget {
     final cubit = context.read<AddCubit>();
     final drafts = state.drafts;
     final total = drafts.fold<double>(0, (s, d) => s + d.amount);
+    final paise = (total * 100).round();
+    final cleanTotal = paise / 100;
+    final totalFormatter = NumberFormat.currency(
+      locale: 'en_IN',
+      symbol: '₹',
+      decimalDigits: paise % 100 != 0 ? 2 : 0,
+    );
     final allValid = drafts.every((d) => d.valid);
 
     final subtitle = state.fromAi
@@ -815,6 +859,7 @@ class _ReviewView extends StatelessWidget {
                     subtitle,
                     style: const TextStyle(color: Palette.textDim),
                   ),
+                  if (state.notice != null) _FallbackNotice(state.notice!),
                   const SizedBox(height: 16),
                   for (var i = 0; i < drafts.length; i++)
                     Padding(
@@ -865,12 +910,17 @@ class _ReviewView extends StatelessWidget {
                       'Total',
                       style: TextStyle(fontSize: 12, color: Palette.textDim),
                     ),
-                    AnimatedAmount(
-                      total,
-                      style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.w800,
-                        fontFeatures: tabularFigures,
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: cleanTotal, end: cleanTotal),
+                      duration: const Duration(milliseconds: 300),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, value, _) => Text(
+                        totalFormatter.format(value),
+                        style: const TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: tabularFigures,
+                        ),
                       ),
                     ),
                   ],
@@ -916,8 +966,7 @@ class _DraftCardState extends State<_DraftCard> {
 
   static String _amountText(double a) => a <= 0
       ? ''
-      : (a == a.roundToDouble() ? a.toInt().toString() : a.toString());
-
+      : (a == a.roundToDouble() ? a.toInt().toString() : a.toStringAsFixed(2));
   @override
   void dispose() {
     _desc.dispose();
@@ -972,8 +1021,11 @@ class _DraftCardState extends State<_DraftCard> {
                   ),
                 ),
               ),
+
               const SizedBox(width: 12),
+
               Expanded(
+                flex: 5,
                 child: TextField(
                   controller: _desc,
                   onChanged: (v) =>
@@ -992,8 +1044,11 @@ class _DraftCardState extends State<_DraftCard> {
                   ),
                 ),
               ),
-              SizedBox(
-                width: 118,
+
+              const SizedBox(width: 8),
+
+              Expanded(
+                flex: 3,
                 child: TextField(
                   controller: _amount,
                   autofocus: d.amount <= 0,
@@ -1196,6 +1251,365 @@ class _SavedView extends StatelessWidget {
               '$count expense${count == 1 ? '' : 's'} added',
               style: const TextStyle(color: Palette.textDim),
             ).animate().fadeIn(delay: 300.ms),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ReceiptSourceSheet extends StatefulWidget {
+  final ValueChanged<ImageSource> onSelected;
+
+  const _ReceiptSourceSheet({required this.onSelected});
+
+  @override
+  State<_ReceiptSourceSheet> createState() => _ReceiptSourceSheetState();
+}
+
+class _ReceiptSourceSheetState extends State<_ReceiptSourceSheet>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _fade;
+  late final Animation<Offset> _slide;
+
+  @override
+  void initState() {
+    super.initState();
+
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 450),
+    );
+
+    _fade = CurvedAnimation(parent: _controller, curve: Curves.easeOut);
+
+    _slide = Tween<Offset>(
+      begin: const Offset(0, 0.12),
+      end: Offset.zero,
+    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
+
+    _controller.forward();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const background = Color(0xFF101522);
+    const surface = Color(0xFF1A2232);
+
+    return FadeTransition(
+      opacity: _fade,
+      child: SlideTransition(
+        position: _slide,
+        child: Container(
+          decoration: const BoxDecoration(
+            color: background,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+            border: Border(
+              top: BorderSide(color: Color(0xFF30394A), width: 0.8),
+            ),
+          ),
+          child: Stack(
+            children: [
+              // Ambient teal glow
+              Positioned(
+                top: -100,
+                right: -80,
+                child: Container(
+                  width: 220,
+                  height: 220,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        Palette.teal.withValues(alpha: 0.13),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Drag handle
+                      Center(
+                        child: Container(
+                          width: 38,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(height: 30),
+
+                      // Header
+                      Row(
+                        children: [
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: Palette.teal.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: Palette.teal.withValues(alpha: 0.2),
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.document_scanner_rounded,
+                              color: Palette.teal,
+                              size: 24,
+                            ),
+                          ),
+
+                          const SizedBox(width: 14),
+
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Scan a receipt',
+                                  style: TextStyle(
+                                    fontSize: 21,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                    letterSpacing: -0.5,
+                                  ),
+                                ),
+                                SizedBox(height: 5),
+                                Text(
+                                  'Choose how you want to import it',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Color(0xFF929BAD),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      const SizedBox(height: 28),
+
+                      // Camera option
+                      _SourceOption(
+                        icon: Icons.camera_alt_rounded,
+                        title: 'Take a photo',
+                        subtitle: 'Capture a receipt using your camera',
+                        accent: Palette.teal,
+                        background: surface,
+                        onTap: () => widget.onSelected(ImageSource.camera),
+                      ),
+
+                      const SizedBox(height: 13),
+
+                      // Gallery option
+                      _SourceOption(
+                        icon: Icons.photo_library_rounded,
+                        title: 'Choose from gallery',
+                        subtitle: 'Import an existing receipt image',
+                        accent: Palette.violet,
+                        background: surface,
+                        onTap: () => widget.onSelected(ImageSource.gallery),
+                      ),
+
+                      const SizedBox(height: 26),
+
+                      // Footer
+                      Center(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.auto_awesome_rounded,
+                              size: 13,
+                              color: Colors.white.withValues(alpha: 0.4),
+                            ),
+                            const SizedBox(width: 7),
+                            Text(
+                              'TEXT EXTRACTED AUTOMATICALLY',
+                              style: TextStyle(
+                                fontSize: 9,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 1.2,
+                                color: Colors.white.withValues(alpha: 0.4),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// SOURCE SELECTION CARD
+// ============================================================
+
+class _SourceOption extends StatefulWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Color accent;
+  final Color background;
+  final VoidCallback onTap;
+
+  const _SourceOption({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.accent,
+    required this.background,
+    required this.onTap,
+  });
+
+  @override
+  State<_SourceOption> createState() => _SourceOptionState();
+}
+
+class _SourceOptionState extends State<_SourceOption> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedScale(
+      scale: _pressed ? 0.975 : 1.0,
+      duration: const Duration(milliseconds: 130),
+      curve: Curves.easeOut,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: widget.onTap,
+          onHighlightChanged: (value) {
+            setState(() => _pressed = value);
+          },
+          borderRadius: BorderRadius.circular(22),
+          splashColor: widget.accent.withValues(alpha: 0.08),
+          highlightColor: Colors.transparent,
+          child: Ink(
+            decoration: BoxDecoration(
+              color: widget.background,
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: widget.accent.withValues(alpha: 0.17)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(17),
+              child: Row(
+                children: [
+                  // Icon
+                  Container(
+                    width: 54,
+                    height: 54,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(17),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          widget.accent.withValues(alpha: 0.24),
+                          widget.accent.withValues(alpha: 0.07),
+                        ],
+                      ),
+                    ),
+                    child: Icon(widget.icon, color: widget.accent, size: 25),
+                  ),
+
+                  const SizedBox(width: 15),
+
+                  // Title and subtitle
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.title,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          widget.subtitle,
+                          style: const TextStyle(
+                            color: Color(0xFF929BAD),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(width: 8),
+
+                  // Arrow
+                  Icon(
+                    Icons.arrow_forward_ios_rounded,
+                    size: 15,
+                    color: widget.accent.withValues(alpha: 0.8),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FallbackNotice extends StatelessWidget {
+  const _FallbackNotice(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: Palette.violet.withAlpha(40),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.phone_android_rounded,
+              size: 14,
+              color: Palette.violet,
+            ),
+            const SizedBox(width: 8),
+            Flexible(child: Text(text, style: const TextStyle(fontSize: 12))),
           ],
         ),
       ),

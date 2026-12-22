@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:pocket_ledger/receipt_scanner.dart';
 import 'package:pocket_ledger/screens/home_screens.dart';
+import 'package:pocket_ledger/screens/settings_screen.dart';
 import 'package:pocket_ledger/widgets/aurora.dart';
 import 'add_sheet.dart';
 import '../app/palette.dart';
@@ -17,13 +19,38 @@ class _AppShellState extends State<AppShell> {
   int _index = 0;
   bool _showSplash = true;
 
+  @override
+  void initState() {
+    super.initState();
+    _recoverLostCameraReceipt();
+  }
+
+  Future<void> _recoverLostCameraReceipt() async {
+    final scanner = ReceiptScanner();
+    try {
+      final lost = await scanner.retrieveLostScan();
+      if (lost == null || !mounted) return;
+      setState(() => _showSplash = false);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        switch (lost) {
+          case LostScanText(:final text):
+            showAddSheet(context, initialReceiptText: text);
+          case LostScanError(:final message):
+            showAddSheet(context, initialError: message);
+        }
+      });
+    } finally {
+      await scanner.dispose();
+    }
+  }
+
   static const _tabs = <Widget>[
     HomeScreen(),
     _Placeholder('History'),
     _Placeholder('Insights'),
-    _Placeholder('Settings'),
+    SettingsScreen(),
   ];
-
   void _onAdd() {
     HapticFeedback.mediumImpact();
     showAddSheet(context);

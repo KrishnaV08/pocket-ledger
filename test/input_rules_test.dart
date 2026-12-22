@@ -47,6 +47,11 @@ void main() {
       expect(keywordCategory('rent'), 'bills');
       expect(keywordCategory('netflix'), 'bills');
       expect(keywordCategory('cab'), 'transport');
+      expect(keywordCategory('chai and snacks'), 'food');
+      expect(keywordCategory('medicines'), 'health');
+      expect(keywordCategory('movies'), 'entertainment');
+      expect(keywordCategory('shirts'), 'shopping');
+      expect(keywordCategory('fruits'), 'groceries');
     });
     test('unknown returns null', () {
       expect(keywordCategory('gift for friend'), isNull);

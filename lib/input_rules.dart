@@ -10,8 +10,8 @@ String normalizeInput(String text) {
   t = t.replaceAllMapped(RegExp(r'(\d+(?:\.\d+)?)\s*(?:lakh|lac)s?\b'),
       (m) => _num(double.parse(m[1]!) * 100000));
   // drop currency markers
-  t = t.replaceAll(RegExp(r'₹|\brs\.?|\binr\b'), ' ');
-  return t.replaceAll(RegExp(r'\s+'), ' ').trim();
+  t = t.replaceAll(RegExp(r'₹|\brs\.?|\binr\b|\brupees?\b'), ' ');
+    return t.replaceAll(RegExp(r'\s+'), ' ').trim();
 }
 
 String _num(double v) =>
@@ -47,17 +47,40 @@ int? detectDaysAgo(String normalized) {
 }
 
 const _keywords = <String, List<String>>{
-  'bills': ['rent', 'electricity', 'water bill', 'phone bill', 'recharge',
-    'internet', 'wifi', 'netflix', 'spotify', 'subscription', 'emi', 'insurance'],
-  'transport': ['cab', 'uber', 'ola', 'auto', 'rickshaw', 'bus', 'metro',
-    'train', 'petrol', 'diesel', 'fuel', 'parking', 'toll'],
-  'groceries': ['grocery', 'groceries', 'vegetable', 'vegetables', 'milk',
-    'fruits', 'kirana', 'supermarket'],
-  'health': ['medicine', 'doctor', 'pharmacy', 'hospital', 'medical'],
-  'food': ['lunch', 'dinner', 'breakfast', 'restaurant', 'cafe', 'coffee',
-    'pizza', 'zomato', 'swiggy', 'snack'],
-  'shopping': ['shirt', 'shoes', 'clothes', 'jeans', 'amazon', 'flipkart'],
-  'entertainment': ['movie', 'cinema', 'concert', 'game'],
+  'bills': [
+    'rent', 'electricity', 'water bill', 'phone bill', 'gas bill',
+    'internet bill', 'recharge', 'broadband', 'postpaid', 'prepaid',
+    'internet', 'wifi', 'netflix', 'spotify', 'subscription', 'emi',
+    'insurance', 'cylinder', 'lpg',
+  ],
+  'transport': [
+    'cab', 'cabs', 'uber', 'ola', 'rapido', 'auto', 'rickshaw', 'bus',
+    'metro', 'train', 'flight', 'petrol', 'diesel', 'fuel', 'cng', 'parking',
+    'toll', 'fastag',
+  ],
+  'groceries': [
+    'grocery', 'groceries', 'vegetable', 'vegetables', 'veggies', 'milk',
+    'bread', 'eggs', 'curd', 'fruit', 'fruits', 'kirana', 'supermarket',
+    'dmart', 'd-mart', 'blinkit', 'zepto', 'bigbasket',
+  ],
+  'health': [
+    'medicine', 'medicines', 'tablet', 'tablets', 'doctor', 'pharmacy',
+    'chemist', 'clinic', 'hospital', 'medical', 'dental',
+  ],
+  'food': [
+    'lunch', 'dinner', 'breakfast', 'restaurant', 'cafe', 'coffee', 'tea',
+    'chai', 'pizza', 'burger', 'burgers', 'biryani', 'dosa', 'noodles',
+    'zomato', 'swiggy', 'snack', 'snacks', 'bakery', 'sweets',
+  ],
+  'shopping': [
+    'shirt', 'shirts', 't-shirt', 'tshirt', 'shoe', 'shoes', 'sneakers',
+    'clothes', 'clothing', 'jeans', 'kurta', 'saree', 'dress', 'amazon',
+    'flipkart', 'myntra', 'zudio',
+  ],
+  'entertainment': [
+    'movie', 'movies', 'cinema', 'pvr', 'inox', 'theatre', 'theater',
+    'concert', 'concerts', 'game', 'games',
+  ],
 };
 
 /// Returns a category if the description clearly matches a keyword.
@@ -65,7 +88,7 @@ String? keywordCategory(String description) {
   final d = description.toLowerCase();
   for (final entry in _keywords.entries) {
     for (final k in entry.value) {
-      if (RegExp('\\b$k\\b').hasMatch(d)) return entry.key;
+      if (RegExp('\\b${RegExp.escape(k)}\\b').hasMatch(d)) return entry.key;
     }
   }
   return null;

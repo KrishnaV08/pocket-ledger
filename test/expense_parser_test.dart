@@ -44,6 +44,12 @@ void main() {
     expect(r.single.category, 'bills');
   });
 
+  test('keyword rule falls back to source input when description is generic', () {
+    final r = parseExpenses(_raw(40, 'other', 'evening drink', 0),
+        source: '40 chai', now: now);
+    expect(r.single.category, 'food');
+  });
+
   test('rules can be switched off', () {
     final r = parseExpenses(_raw(2500, 'transport', 'rent', 0),
         source: '2500 rent', useRules: false, now: now);
